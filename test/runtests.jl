@@ -9,6 +9,7 @@ using Test
 @safetestset "Interpolators" begin @time include("interpolators.jl") end
 
 @safetestset "Writers" begin @time include("writers.jl") end
+@safetestset "Asynchronous writers" begin @time include("writers_asynchronous.jl") end
 
 @safetestset "Schedules" begin @time include("schedules.jl") end
 @safetestset "DiagnosticVariable" begin @time include("diagnostic_variable.jl") end

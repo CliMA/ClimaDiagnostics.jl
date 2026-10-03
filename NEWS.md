@@ -3,6 +3,12 @@
 main
 -------
 
+- Add the keyword argument `asynchronous` to `NetCDFWriter`, which writes the files on
+  a separate task while the simulation continues, and `Base.flush` for writers, which
+  waits until the queued writes are finished. The `DiagnosticsCallback` calls `flush` on
+  every writer at the end of `solve!`.
+  PR [#NNN](https://github.com/CliMA/ClimaDiagnostics.jl/pull/NNN)
+
 v0.4.1
 -------
 

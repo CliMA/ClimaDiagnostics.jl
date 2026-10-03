@@ -92,6 +92,38 @@ the order of the attributes matters, you may want to use an
 [`OrderedDict`](https://juliacollections.github.io/OrderedCollections.jl/dev/#OrderedDicts)
 from `OrderedCollections.jl`.
 
+### Asynchronous writes
+
+With `asynchronous = true`, the `NetCDFWriter` writes its files on a separate task
+while the simulation continues. `write_field!` copies the interpolated output to one of
+two host arrays kept for each diagnostic, queues the write, and returns. One task runs the
+queued writes of every asynchronous `NetCDFWriter`, in the order in which they were
+queued, so that only that task calls the NetCDF library for these writers. When both host
+arrays of a diagnostic are still read by queued writes, `write_field!` waits for the
+older write to finish.
+
+`sync` queues a sync of the files and returns. `flush` returns once every queued write
+and sync of the writer is finished, and `close` closes the files after the queued
+writes. At the end of `solve!`, the `DiagnosticsCallback` calls `flush` on every writer,
+and a process that exits waits for the queued writes first. `flush` of a synchronous
+writer returns at once.
+An error of a queued write is thrown by the next call of `write_field!`, `sync`, `flush`,
+or `close` on that writer.
+
+The writes run concurrently with the simulation only if Julia has a thread other than
+the one of the simulation in its default thread pool. Julia 1.12 and later start with one
+default thread and one interactive thread, which runs the main task, so the writes run
+concurrently unless Julia is started with `--threads=1`. Julia 1.10 and 1.11 start with
+one default thread and need `--threads=2` or more. Asynchronous writes require NCDatasets
+0.14.12 or later and a thread-safe HDF5 library, because other code, such as a reader of
+input files or an HDF5 checkpoint, can call NetCDF or HDF5 on another thread while writes
+are queued; without them, the `NetCDFWriter` writes synchronously and warns. Outputs that
+are still queued when the process is killed are lost.
+
+```julia
+writer = NetCDFWriter(space, output_dir; asynchronous = true)
+```
+
 !!! note
     The `NetCDFWriter` cannot save raw `ClimaCore.Fields`, only fields that are
     resampled onto a Cartesian grids are supported. If you need such capability,
@@ -102,6 +134,7 @@ ClimaDiagnostics.Writers.NetCDFWriter(space::Spaces.AbstractSpace, output_dir)
 ClimaDiagnostics.Writers.interpolate_field!(writer::ClimaDiagnostics.Writers.NetCDFWriter, field, diagnostic, u, p, t)
 ClimaDiagnostics.Writers.write_field!(writer::ClimaDiagnostics.Writers.NetCDFWriter, field, diagnostic, u, p, t, window_start)
 ClimaDiagnostics.Writers.sync(writer::ClimaDiagnostics.Writers.NetCDFWriter)
+Base.flush(writer::ClimaDiagnostics.Writers.NetCDFWriter)
 Base.close(writer::ClimaDiagnostics.Writers.NetCDFWriter)
 ```
 

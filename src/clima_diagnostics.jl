@@ -527,6 +527,8 @@ end
     DiagnosticsCallback(diagnostics_handler::DiagnosticsHandler)
 
 Translate a `DiagnosticsHandler` into a SciML callback ready to be used.
+
+When the solve ends, the callback calls `flush` on every writer of `diagnostics_handler`.
 """
 function DiagnosticsCallback(diagnostics_handler::DiagnosticsHandler)
     sciml_callback(integrator) =
@@ -538,7 +540,25 @@ function DiagnosticsCallback(diagnostics_handler::DiagnosticsHandler)
     # diagnostics functions to call
     condition = (_, _, _) -> true
 
-    return ClimaTimeSteppers.DiscreteCallback(condition, sciml_callback)
+    finalize = (_, _, _, _) -> flush_writers(diagnostics_handler)
+
+    return ClimaTimeSteppers.DiscreteCallback(
+        condition,
+        sciml_callback;
+        finalize,
+    )
+end
+
+"""
+    flush_writers(diagnostic_handler::DiagnosticsHandler)
+
+Call `flush` once on each writer of the diagnostics in `diagnostic_handler`.
+"""
+function flush_writers(diagnostic_handler::DiagnosticsHandler)
+    writers =
+        (d.output_writer for d in diagnostic_handler.scheduled_diagnostics)
+    foreach(flush, unique(objectid, writers))
+    return nothing
 end
 
 """

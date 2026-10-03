@@ -92,15 +92,29 @@ struct NetCDFWriter{
 
     """Horizontal interpolation method for remapping. Passed to `ClimaCore.Remapping.Remapper`."""
     horizontal_method::HRM
+
+    """State of the asynchronous writes, or `nothing` if the writer writes synchronously."""
+    asynchronous_writes::Union{Nothing, AsynchronousWrites}
 end
 
 """
     close(writer::NetCDFWriter)
 
 Close all the open files in `writer`.
+
+If `writer` writes asynchronously, close the files after its queued writes, and throw the
+first error of these writes that was not thrown before.
 """
 function Base.close(writer::NetCDFWriter)
-    foreach(NCDatasets.close, values(writer.open_files))
+    close_files() = foreach(NCDatasets.close, values(writer.open_files))
+    writes = writer.asynchronous_writes
+    if isnothing(writes)
+        close_files()
+    else
+        wait_for_job(submit!(writes, close_files; after_error = true))
+        writes.unsynced = false
+        throw_if_failed(writes; unreported_only = true)
+    end
     return nothing
 end
 
@@ -143,6 +157,11 @@ Keyword arguments
   `SpectralElementRemapping()` (default) uses Lagrange polynomial at spectral element quadrature points;
   `BilinearRemapping()` uses bilinear on the 2-point cell (1D/2D horizontal).
   Passed to `ClimaCore.Remapping.Remapper`.
+- `asynchronous`: When `true`, `write_field!` copies the interpolated output to a host
+                  array, queues the write, and returns, and one task writes the files of
+                  every asynchronous `NetCDFWriter` while the caller continues. The section
+                  "Asynchronous writes" of the documentation describes `sync`, `flush`,
+                  errors, and requirements. Default: `false`.
 """
 function NetCDFWriter(
     space::Spaces.AbstractSpace,
@@ -156,6 +175,7 @@ function NetCDFWriter(
     horizontal_pts = nothing,
     global_attribs = nothing,
     horizontal_method::AbstractRemappingMethod = SpectralElementRemapping(),
+    asynchronous = false,
 )
     if z_sampling_method isa RealPressureLevelsMethod &&
        space != pressure_space(z_sampling_method)
@@ -266,6 +286,7 @@ function NetCDFWriter(
         vpts,
         global_attribs,
         horizontal_method,
+        asynchronous_writes(asynchronous),
     )
 end
 
@@ -280,6 +301,7 @@ function NetCDFWriter(
     start_date = nothing,
     global_attribs = nothing,
     horizontal_method::AbstractRemappingMethod = SpectralElementRemapping(),
+    asynchronous = false,
 )
     if z_sampling_method isa RealPressureLevelsMethod &&
        space != pressure_space(z_sampling_method)
@@ -354,6 +376,7 @@ function NetCDFWriter(
         vpts,
         global_attribs,
         horizontal_method,
+        asynchronous_writes(asynchronous),
     )
 end
 
@@ -365,6 +388,7 @@ function NetCDFWriter(
                     EveryStepSchedule() : nothing,
     start_date = nothing,
     global_attribs = nothing,
+    asynchronous = false,
     kwargs...,
 )
     isempty(kwargs) || @warn(
@@ -412,6 +436,7 @@ function NetCDFWriter(
         nothing,
         global_attribs,
         horizontal_method,
+        asynchronous_writes(asynchronous),
     )
 end
 
@@ -543,6 +568,9 @@ Attributes are appended to the dataset:
 - `units`
 - `comments`
 - `start_date`
+
+If `writer` writes asynchronously, copy the resampled field to a host array, queue the
+write, and return.
 """
 NVTX.@annotate function write_field!(
     writer::NetCDFWriter,
@@ -557,20 +585,94 @@ NVTX.@annotate function write_field!(
     ClimaComms.iamroot(ClimaComms.context(field)) || return nothing
 
     space = axes(field)
+    start_date = get_start_date(writer, p)
+    output = writer.preallocated_output_arrays[diagnostic]
+    writes = writer.asynchronous_writes
 
-    maybe_move_to_cpu =
-        ClimaComms.device(field) isa ClimaComms.CUDADevice ? Array : identity
-    interpolated_field =
-        maybe_move_to_cpu(writer.preallocated_output_arrays[diagnostic])
+    if isnothing(writes)
+        maybe_move_to_cpu =
+            ClimaComms.device(field) isa ClimaComms.CUDADevice ? Array :
+            identity
+        interpolated_field = maybe_move_to_cpu(output)
 
-    if space isa Spaces.PointSpace
-        # If the space is a point space, we have to remove the singleton dimension
-        interpolated_field = interpolated_field[]
-    elseif space isa Spaces.MultiPointSpace
-        # vec return the data from the columns in matching order of the coordinates
-        interpolated_field = vec(interpolated_field)
+        if space isa Spaces.PointSpace
+            # Remove the singleton dimension of a point space
+            interpolated_field = interpolated_field[]
+        elseif space isa Spaces.MultiPointSpace
+            # vec return the data from the columns in matching order of the coordinates
+            interpolated_field = vec(interpolated_field)
+        end
+        write_to_file!(
+            writer,
+            interpolated_field,
+            space,
+            diagnostic,
+            t,
+            window_start,
+            start_date,
+        )
+        return nothing
     end
 
+    if space isa Spaces.PointSpace
+        value = Array(output)[]
+        submit!(
+            writes,
+            () -> write_to_file!(
+                writer,
+                value,
+                space,
+                diagnostic,
+                t,
+                window_start,
+                start_date,
+            ),
+        )
+    else
+        host_arrays, i = host_array!(writes, diagnostic, output)
+        # vec return the data from the columns in matching order of the coordinates
+        array =
+            space isa Spaces.MultiPointSpace ? vec(host_arrays.arrays[i]) :
+            host_arrays.arrays[i]
+        host_arrays.jobs[i] = submit!(
+            writes,
+            () -> write_to_file!(
+                writer,
+                array,
+                space,
+                diagnostic,
+                t,
+                window_start,
+                start_date,
+            ),
+        )
+    end
+    writes.unsynced = true
+    return nothing
+end
+
+"""
+    write_to_file!(
+        writer::NetCDFWriter,
+        interpolated_field,
+        space,
+        diagnostic,
+        t,
+        window_start,
+        start_date,
+    )
+
+Append `interpolated_field`, a host array or a number, to the file of `diagnostic`.
+"""
+function write_to_file!(
+    writer::NetCDFWriter,
+    interpolated_field,
+    space,
+    diagnostic,
+    t,
+    window_start,
+    start_date,
+)
     FT = Spaces.undertype(space)
 
     if writer.z_sampling_method isa RealPressureLevelsMethod
@@ -599,7 +701,6 @@ NVTX.@annotate function write_field!(
 
     nc = writer.open_files[output_path]
 
-    start_date = get_start_date(writer, p)
     t isa ITime && check_start_date(t, start_date)
     window_start isa ITime && check_start_date(window_start, start_date)
 
@@ -805,10 +906,42 @@ end
 
 Call `NCDatasets.sync` on all the files in the `writer.unsynced_datasets` list.
 `NCDatasets.sync` ensures that the values are written to file.
+
+If `writer` writes asynchronously, queue the sync after the queued writes and return.
 """
 function sync(writer::NetCDFWriter)
+    writes = writer.asynchronous_writes
+    if isnothing(writes)
+        sync_files!(writer)
+    else
+        throw_if_failed(writes)
+        if writes.unsynced
+            submit!(writes, () -> sync_files!(writer))
+            writes.unsynced = false
+        end
+    end
+    return nothing
+end
+
+function sync_files!(writer::NetCDFWriter)
     foreach(NCDatasets.sync, writer.unsynced_datasets)
     empty!(writer.unsynced_datasets)
+    return nothing
+end
+
+"""
+    flush(writer::NetCDFWriter)
+
+Return once the queued writes and syncs of `writer` have finished, and throw the first error
+of these writes.
+
+A synchronous `writer` has no queued writes, and `flush` returns at once.
+"""
+function Base.flush(writer::NetCDFWriter)
+    writes = writer.asynchronous_writes
+    isnothing(writes) && return nothing
+    wait_for_job(writes.last_job)
+    throw_if_failed(writes)
     return nothing
 end
 
