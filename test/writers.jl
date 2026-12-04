@@ -2012,3 +2012,79 @@ end
     @test occursin("RealPressureLevelsMethod", out_summary)
     @test !occursin('\n', out_summary)
 end
+
+@testset "HDF5Writer single file" begin
+    InputOutput = ClimaCore.InputOutput
+    space = SphericalShellSpace()
+    context = ClimaComms.context(space)
+    fields = [Fields.coordinate_field(space).z .* i for i in 1:3]
+    window_starts = [0.0, 10.0, 20.0]
+    ts = [10.0, 20.0, 30.0]
+    start_date = Dates.DateTime(2010)
+
+    writer = Writers.HDF5Writer(output_dir; single_file = true)
+    variable = ClimaDiagnostics.DiagnosticVariable(;
+        compute = (u, p, t) -> u,
+        short_name = "ta",
+        units = "K",
+        standard_name = "air_temperature",
+    )
+    diagnostic(name; reduction_time_func = nothing) =
+        ClimaDiagnostics.ScheduledDiagnostic(;
+            variable,
+            output_writer = writer,
+            reduction_time_func,
+            output_short_name = name,
+            output_long_name = "$name long name",
+        )
+
+    function write_outputs!(diag, indices; to_time = identity)
+        for i in indices
+            Writers.write_field!(
+                diag.output_writer,
+                fields[i],
+                diag,
+                nothing,
+                nothing,
+                to_time(ts[i]),
+                to_time(window_starts[i]),
+            )
+        end
+    end
+
+    function test_outputs(diag)
+        name = diag.output_short_name
+        path = joinpath(output_dir, "$name.h5")
+        reader = InputOutput.HDF5Reader(path, context)
+        times = isnothing(diag.reduction_time_func) ? ts : window_starts
+        @test InputOutput.nindices(reader, name) ==
+              length(reader.file["time"]) ==
+              length(fields)
+        @test reader.file["time"][:] == times
+        @test reader.file["time_bnds"][:, :] == [window_starts'; ts']
+        for (i, field) in enumerate(fields)
+            @test parent(InputOutput.read_field(reader, name; index = i)) ==
+                  parent(field)
+        end
+        attributes = InputOutput.HDF5.attrs(reader.file)
+        @test attributes["short_name"] == name
+        @test attributes["long_name"] == diag.output_long_name
+        @test attributes["variable_units"] == "K"
+        @test attributes["standard_variable_name"] == "air_temperature"
+        close(reader)
+    end
+
+    to_itime(t) = ITime(t; epoch = start_date)
+    cases = [
+        ("ta_inst_float", nothing, identity),
+        ("ta_inst_float32", nothing, Float32),
+        ("ta_average_float", +, identity),
+        ("ta_inst_itime", nothing, to_itime),
+        ("ta_average_itime", +, to_itime),
+    ]
+    for (name, reduction, to_time) in cases
+        diag = diagnostic(name; reduction_time_func = reduction)
+        write_outputs!(diag, 1:3; to_time)
+        test_outputs(diag)
+    end
+end

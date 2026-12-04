@@ -41,6 +41,8 @@ function setup_integrator(
 
     dummy_writer = ClimaDiagnostics.Writers.DummyWriter()
     h5_writer = ClimaDiagnostics.Writers.HDF5Writer(output_dir)
+    h5_single_file_writer =
+        ClimaDiagnostics.Writers.HDF5Writer(output_dir; single_file = true)
     if space isa ClimaCore.Spaces.PointSpace
         nc_writer = ClimaDiagnostics.Writers.NetCDFWriter(
             space,
@@ -136,6 +138,10 @@ function setup_integrator(
         variable = simple_var,
         output_writer = h5_writer,
     )
+    inst_diagnostic_h5_single_file = ClimaDiagnostics.ScheduledDiagnostic(
+        variable = simple_var,
+        output_writer = h5_single_file_writer,
+    )
 
     inst_every3s_diagnostic_another = ClimaDiagnostics.ScheduledDiagnostic(
         variable = simple_var,
@@ -153,6 +159,7 @@ function setup_integrator(
         average_diagnostic_lazy,
         average_diagnostic_field,
         inst_diagnostic_h5,
+        inst_diagnostic_h5_single_file,
         inst_every3s_diagnostic,
         inst_every3s_diagnostic_another,
     ]
@@ -284,6 +291,20 @@ for (space, space_name, written_space_dims) in spaces_test_list
                 reader.file,
                 "time_bnds",
             ) == [9.0, 10.0]
+            close(reader)
+            reader = ClimaCore.InputOutput.HDF5Reader(
+                joinpath(output_dir, "YO_1it_inst.h5"),
+                context,
+            )
+            @test ClimaCore.InputOutput.nindices(reader, "YO_1it_inst") == 11
+            @test reader.file["time"][:] == 0:10
+            @test parent(
+                ClimaCore.InputOutput.read_field(
+                    reader,
+                    "YO_1it_inst";
+                    index = 11,
+                ),
+            ) == parent(integrator.u.my_var)
             close(reader)
             @test length(keys(dict_writer.dict["YO_1it_inst"])) == 11
             @test dict_writer.dict["YO_1it_inst"][integrator.t] ==
