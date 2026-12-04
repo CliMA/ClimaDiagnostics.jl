@@ -193,6 +193,26 @@ The `HDF5Writer` writes one file per variable per timestep. The name of the file
 is determined by the `output_short_name` field of the `ScheduledDiagnostic` that
 is being output.
 
+With `HDF5Writer(output_dir; single_file = true)`, all the outputs of a
+diagnostic are appended to one file, `<output_short_name>.h5`. It stores the
+grid once, the outputs as one indexed field, and their times in seconds in the
+datasets `time` and `time_bnds`. Each output is read back as a `Field`:
+
+```julia
+import ClimaComms
+import ClimaCore: InputOutput
+
+reader = InputOutput.HDF5Reader("ta_1h_inst.h5", ClimaComms.context())
+n = length(reader.file["time"]) # number of complete outputs
+ta = InputOutput.read_field(reader, "ta_1h_inst"; index = n)
+t = reader.file["time"][n]
+close(reader)
+```
+
+Existing files are appended to, so a simulation that restarts into the same
+`output_dir` adds to the earlier outputs without checking their times. A job
+killed while writing can corrupt the file and lose all its outputs.
+
 > Note: The `HDF5Writer` in `ClimaDiagnostics` is currently the least developed
 > one. If you need this writer, we can expand it.
 
