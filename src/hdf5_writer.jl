@@ -7,15 +7,11 @@ import NVTX
 """
     HDF5Writer(output_dir; asynchronous = false)
 
-Save a `ScheduledDiagnostic` to HDF5 files inside the `output_dir`.
+Save a `ScheduledDiagnostic` to HDF5 files inside `output_dir`.
 
 Each output time of each diagnostic is saved to a file of its own.
-
-With `asynchronous = true`, `write_field!` copies the field to a host array,
-queues the write, and returns, and one task writes the files of every
-asynchronous writer while the caller continues. The section "Asynchronous writes
-of the `HDF5Writer`" of the documentation describes `flush`, errors, and
-requirements.
+With `asynchronous = true`, the files are written on a separate task
+while the simulation continues; see [Asynchronous writes](@ref).
 
 !!! note
 
@@ -26,8 +22,8 @@ requirements.
 struct HDF5Writer <: AbstractWriter
     """The base folder where to save the files."""
     output_dir::String
-    """State of the asynchronous writes, or `nothing` if the writer writes
-    synchronously."""
+    """State of the asynchronous writes,
+    or `nothing` if the writer writes synchronously."""
     asynchronous_writes::Union{Nothing, AsynchronousWrites}
 end
 
@@ -43,11 +39,11 @@ asynchronous_writes_requirement(
 """
     close(writer::HDF5Writer)
 
-Return once the queued writes of `writer` finish, and throw the first error of
-these writes that was not thrown before.
+Return once the queued writes of `writer` finish.
 
-The `HDF5Writer` keeps no file open between writes, so a synchronous `writer`
-has nothing to close.
+Throw the first error of these writes that was not thrown before.
+The `HDF5Writer` keeps no file open between writes,
+so a synchronous `writer` has nothing to close.
 """
 function Base.close(writer::HDF5Writer)
     writes = writer.asynchronous_writes
@@ -77,17 +73,15 @@ end
 
 Write `field` of `diagnostic` to an HDF5 file in `writer.output_dir`.
 
-For instantaneous diagnostics, the output is saved at time `t`. For time-reduced
-diagnostics, it is saved at `window_start`, the start of the output window that
-ends at `t`. The `time_bnds` attribute stores `[window_start, t]`.
-
-The layout of the files is described in the documentation of the writers.
-`Field`s can be read back using the `InputOutput` module in `ClimaCore`.
+For instantaneous diagnostics, the output is saved at time `t`.
+For time-reduced diagnostics, it is saved at `window_start`,
+the start of the output window that ends at `t`.
+The `time_bnds` attribute stores `[window_start, t]`.
+`Field`s can be read back with the `InputOutput` module of `ClimaCore`.
 
 If `writer` writes asynchronously, copy the values of `field` to a host array,
-queue the write, and return. An output that is not a `Fields.Field`, a field
-distributed with MPI, and a field on a GPU whose grid has topography or a mask
-or whose space has points, are written synchronously.
+queue the write, and return.
+Some outputs are written synchronously; see [Asynchronous writes](@ref).
 """
 NVTX.@annotate function write_field!(
     writer::HDF5Writer,
@@ -164,9 +158,10 @@ end
 
 Return whether writing a field on `space` reads no grid data from the device.
 
-The surface of a grid with topography, a grid mask, and the points of a point
-space or of a multi-point grid are arrays on the device of the space, which
-`InputOutput.write!` stores in the file.
+The surface of a grid with topography, a grid mask,
+and the points of a point space or of a multi-point grid
+are arrays on the device of the space,
+which `InputOutput.write!` stores in the file.
 """
 grid_on_host(space) = false
 grid_on_host(space::Spaces.AbstractSpace) =
@@ -193,10 +188,10 @@ grid_on_host(grid::Grids.LevelGrid) = grid_on_host(grid.full_grid)
 
 Write `field` to the file of `diagnostic` in `output_dir`.
 
-With `rename_when_complete = true`, a file of one output time is written as
-`<output_short_name>_<time>.h5.part` and renamed to
-`<output_short_name>_<time>.h5` once it is closed, and the partial file is
-removed if the write throws.
+With `rename_when_complete = true`, the file is written as
+`<output_short_name>_<time>.h5.part`
+and renamed to `<output_short_name>_<time>.h5` once it is closed.
+If the write throws, the partial file is removed.
 """
 function write_to_file!(
     writer::HDF5Writer,

@@ -6,19 +6,20 @@ import HDF5_jll
 
 Jobs that one task runs in the order in which they were submitted.
 
-Every `NetCDFWriter` and `HDF5Writer` with asynchronous writes submits its
-writes to the same `WriteQueue`, and its task runs them.
+Every `NetCDFWriter` and `HDF5Writer` with asynchronous writes
+submits its writes to the same `WriteQueue`, and its task runs them.
 """
 mutable struct WriteQueue
     """Jobs submitted and not yet taken by the task."""
     jobs::Channel{Any}
 
-    """Task that runs the jobs, or `nothing` before the first submission and
-    after the task stopped."""
+    """Task that runs the jobs,
+    or `nothing` before the first submission and after the task stopped."""
     task::Union{Nothing, Task}
 
-    """Lock of the counters of the queue and of the exceptions of every
-    `AsynchronousWrites`, notified after each job."""
+    """Lock of the counters of the queue
+    and of the exceptions of every `AsynchronousWrites`,
+    notified after each job."""
     condition::Threads.Condition
 
     """Number of jobs submitted."""
@@ -37,12 +38,15 @@ const WRITE_QUEUE = Ref{WriteQueue}()
     HostArrays
 
 Two host arrays that hold the outputs of one diagnostic in turn.
-
-`jobs` holds the number of the job that last read each array.
 """
 mutable struct HostArrays{A <: Array}
+    """The two arrays."""
     arrays::NTuple{2, A}
+
+    """Number of the job that last read each array."""
     jobs::Vector{Int}
+
+    """Index of the array that the next output is copied to."""
     next::Int
 end
 
@@ -111,9 +115,10 @@ function asynchronous_writes_requirement end
 
 Return the state of asynchronous writes of a writer of type `W`, or `nothing`.
 
-`nothing` means that the writer writes synchronously: `asynchronous` is `false`,
-or the loaded libraries do not support asynchronous writes of `W`, which a
-warning reports.
+`nothing` means that the writer writes synchronously.
+That is the case if `asynchronous` is `false`,
+or if the loaded libraries do not support asynchronous writes of `W`,
+which a warning reports.
 """
 function asynchronous_writes(asynchronous, W::Type)
     asynchronous || return nothing
@@ -158,12 +163,14 @@ end
 
 Submit `f` to the `WriteQueue` for the writer with state `writes`.
 
-`f` is a function without arguments. Return the number of the job.
+`f` is a function without arguments.
+Return the number of the job.
 
-The job does not run if an earlier job of the same writer threw, unless
-`after_error` is `true`. An exception thrown by `f` is kept in `writes`. Unless
-`after_error` is `true`, a kept exception is thrown here instead of submitting
-`f`.
+The job does not run if an earlier job of the same writer threw,
+unless `after_error` is `true`.
+An exception thrown by `f` is kept in `writes`.
+Unless `after_error` is `true`, a kept exception is thrown here
+instead of submitting `f`.
 """
 function submit!(writes::AsynchronousWrites, f; after_error = false)
     after_error || throw_if_failed(writes)
@@ -183,8 +190,11 @@ end
 
 Submit `f`, a write of the writer with state `writes`, as `submit!` does.
 
-The job calls `f` while it holds the lock of HDF5.jl, `HDF5.API.liblock`, after
-it turns off the printing of HDF5 error stacks on its thread.
+The job calls `f` while it holds the lock of HDF5.jl, `HDF5.API.liblock`,
+after it turns off the printing of HDF5 error stacks on its thread.
+Another task that calls HDF5 through HDF5.jl waits for the job that runs.
+Because the lock is not fair, that task can also wait for the queued jobs
+after the one that runs.
 """
 submit_write!(writes::AsynchronousWrites, f; after_error = false) =
     submit!(writes, () -> locked_write(f); after_error)
@@ -257,8 +267,8 @@ end
 
 Return once the jobs of the `WriteQueue` up to the job number `n` are finished.
 
-If the task of the `WriteQueue` stopped, start a new one for the jobs not yet
-run.
+If the task of the `WriteQueue` stopped,
+start a new one for the jobs not yet run.
 """
 function wait_for_job(n)
     queue = WRITE_QUEUE[]
@@ -308,8 +318,8 @@ end
 
 Copy `output` to the next host array of `diagnostic`.
 
-Return the `HostArrays` and the index of that array. The copy waits until the
-job that last read the array is finished.
+Return the `HostArrays` and the index of that array.
+The copy waits until the job that last read the array is finished.
 """
 function host_array!(writes::AsynchronousWrites, diagnostic, output)
     host_arrays = get!(() -> HostArrays(output), writes.host_arrays, diagnostic)

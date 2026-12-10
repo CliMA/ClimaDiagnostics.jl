@@ -92,7 +92,8 @@ struct NetCDFWriter{
     """Horizontal interpolation method for remapping. Passed to `ClimaCore.Remapping.Remapper`."""
     horizontal_method::HRM
 
-    """State of the asynchronous writes, or `nothing` if the writer writes synchronously."""
+    """State of the asynchronous writes,
+    or `nothing` if the writer writes synchronously."""
     asynchronous_writes::Union{Nothing, AsynchronousWrites}
 end
 
@@ -101,8 +102,8 @@ end
 
 Close all the open files in `writer`.
 
-If `writer` writes asynchronously, close the files after its queued writes, and throw the
-first error of these writes that was not thrown before.
+If `writer` writes asynchronously, close the files after its queued writes,
+and throw the first error of these writes that was not thrown before.
 """
 function Base.close(writer::NetCDFWriter)
     close_files() = foreach(NCDatasets.close, values(writer.open_files))
@@ -164,11 +165,8 @@ Keyword arguments
   `SpectralElementRemapping()` (default) uses Lagrange polynomial at spectral element quadrature points;
   `BilinearRemapping()` uses bilinear on the 2-point cell (1D/2D horizontal).
   Passed to `ClimaCore.Remapping.Remapper`.
-- `asynchronous`: When `true`, `write_field!` copies the interpolated output to a host
-                  array, queues the write, and returns, and one task writes the files of
-                  every asynchronous writer while the caller continues. The section
-                  "Asynchronous writes of the `NetCDFWriter`" of the documentation
-                  describes `sync`, `flush`, errors, and requirements. Default: `false`.
+- `asynchronous`: Write the files on a separate task while the simulation continues;
+                  see [Asynchronous writes](@ref). Default: `false`.
 """
 function NetCDFWriter(
     space::Spaces.AbstractSpace,
@@ -576,8 +574,8 @@ Attributes are appended to the dataset:
 - `comments`
 - `start_date`
 
-If `writer` writes asynchronously, copy the resampled field to a host array, queue the
-write, and return.
+If `writer` writes asynchronously, copy the resampled field to a host array,
+queue the write, and return.
 """
 NVTX.@annotate function write_field!(
     writer::NetCDFWriter,
@@ -824,8 +822,9 @@ end
 
 Return the `units` and `calendar` attributes of the `time` coordinate.
 
-The `calendar` attribute is returned only with a `start_date`. With a `start_date`,
-times are seconds since `start_date`, so they can be decoded as dates.
+The `calendar` attribute is returned only with a `start_date`.
+With a `start_date`, times are seconds since `start_date`,
+so they can be decoded as dates.
 """
 time_units_and_calendar(::Nothing) = (; units = "s")
 function time_units_and_calendar(start_date::Dates.DateTime)
@@ -852,8 +851,8 @@ end
 
 Return the variable of `diagnostic` stored in `nc` and its current temporal size.
 
-If the variable does not exist, initialize and store it in `nc` with its
-attributes, and return the new NetCDF variable and 0 as the temporal size.
+If the variable does not exist, initialize and store it in `nc` with its attributes,
+and return the new NetCDF variable and 0 as the temporal size.
 """
 function get_var_and_t_index!(
     nc,

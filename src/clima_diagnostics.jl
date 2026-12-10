@@ -528,7 +528,8 @@ end
 
 Translate a `DiagnosticsHandler` into a SciML callback ready to be used.
 
-When the solve ends, the callback calls `flush` on every writer of `diagnostics_handler`.
+When the solve ends,
+the callback calls `flush` on every writer of `diagnostics_handler`.
 """
 function DiagnosticsCallback(diagnostics_handler::DiagnosticsHandler)
     sciml_callback(integrator) =

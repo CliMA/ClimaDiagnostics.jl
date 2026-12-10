@@ -92,47 +92,6 @@ the order of the attributes matters, you may want to use an
 [`OrderedDict`](https://juliacollections.github.io/OrderedCollections.jl/dev/#OrderedDicts)
 from `OrderedCollections.jl`.
 
-### Asynchronous writes of the `NetCDFWriter`
-
-With `asynchronous = true`, the `NetCDFWriter` writes its files on a separate
-task while the simulation continues. `write_field!` copies the interpolated
-output to one of two host arrays kept for each diagnostic, queues the write, and
-returns. One task runs the queued writes of every asynchronous writer, the
-`NetCDFWriter` and the `HDF5Writer`, in the order in which they were queued.
-When both host arrays of a diagnostic are still read by queued writes,
-`write_field!` waits for the older write to finish, so that the simulation is at
-most two outputs of a diagnostic ahead of the files. The value of a point space
-is queued without a host array, so its writes do not wait.
-
-`sync` queues a sync of the files and returns. `flush` returns once every queued
-write and sync of the writer is finished, and `close` closes the files after the
-queued writes. At the end of `solve!`, the `DiagnosticsCallback` calls `flush`
-on every writer, and a process that exits waits for the queued writes first.
-`flush` of a synchronous writer returns at once. An error of a queued write is
-thrown by the next call of `write_field!`, `sync`, `flush`, or `close` on that
-writer, and the later writes of that writer are skipped.
-
-Each queued write holds the lock of HDF5.jl, `HDF5.API.liblock`, while it runs.
-A call of another task into HDF5 through HDF5.jl, such as an HDF5 checkpoint,
-therefore waits for the queued write that runs. Because the lock is not fair, it
-can also wait for every write queued before it.
-
-The writes run concurrently with the simulation only if Julia has a thread other
-than the one of the simulation in its default thread pool. Julia 1.12 and later
-start with one default thread and one interactive thread, which runs the main
-task, so the writes run concurrently unless Julia is started with
-`--threads=1`. Julia 1.10 and 1.11 start with one default thread and need
-`--threads=2` or more. Asynchronous writes require NCDatasets 0.14.12 or later,
-which serializes the calls into the NetCDF library, and a thread-safe HDF5
-library, because other code, such as a reader of input files, can call NetCDF on
-another thread while writes are queued. Without them, the `NetCDFWriter` writes
-synchronously and warns. Outputs that are still queued when the process is
-killed are lost.
-
-```julia
-writer = NetCDFWriter(space, output_dir; asynchronous = true)
-```
-
 !!! note
     The `NetCDFWriter` cannot save raw `ClimaCore.Fields`, only fields that are
     resampled onto a Cartesian grids are supported. If you need such capability,
@@ -235,50 +194,6 @@ The `HDF5Writer` writes one file per variable per timestep. The name of the file
 is determined by the `output_short_name` field of the `ScheduledDiagnostic` that
 is being output and the time.
 
-### Asynchronous writes of the `HDF5Writer`
-
-With `asynchronous = true`, the `HDF5Writer` writes its files on the task that
-runs the queued writes of every asynchronous writer, as the asynchronous
-`NetCDFWriter` does. `write_field!` copies the values of the field from the
-device to one of two host arrays kept for each diagnostic, queues the write, and
-returns. Once `write_field!` returns, the caller can change the field. When both
-host arrays of a diagnostic are still read by queued writes, `write_field!`
-waits for the older write to finish. On a GPU, the queued writes read no device
-memory: a field whose grid has topography or a mask, or whose space is a point
-space or has a multi-point grid, is written synchronously, and a warning reports
-each such output once. A synchronous write of an asynchronous writer holds the
-lock of HDF5.jl, so it waits for the queued write that runs.
-
-The queued write of an output time writes the file
-`<output_short_name>_<time>.h5.part` and renames it to
-`<output_short_name>_<time>.h5` once it is closed; if the write throws, the
-partial file is removed. A file under its final name is therefore complete after
-an error and after the process is killed. After a crash of the node, a file
-written shortly before can lack data that the operating system had not written
-to the disk, as with synchronous writes.
-
-`flush` and `close` return once every queued write of the writer is finished. At the end of `solve!`, the
-`DiagnosticsCallback` calls `flush` on every writer, and a process that exits
-waits for the queued writes first. An error of a queued write is thrown by the
-next call of `write_field!`, `flush`, or `close` on that writer, and the later
-writes of that writer are skipped. Each queued write holds the lock of HDF5.jl,
-as for the `NetCDFWriter`.
-
-Asynchronous writes of the `HDF5Writer` require a thread-safe HDF5 library,
-because other code, such as a reader of NetCDF input files, can call HDF5
-through the NetCDF library on another thread while writes are queued. Without
-it, the `HDF5Writer` writes synchronously and warns. An output that is not a
-`ClimaCore.Fields.Field`, a field distributed with MPI, and a field on a GPU
-whose grid has topography or a mask or whose space has points are written
-synchronously under their final name. The writes run concurrently with the
-simulation only if Julia has a thread other than the one of the simulation in
-its default thread pool, as for the `NetCDFWriter`. Outputs that are still
-queued when the process is killed are lost.
-
-```julia
-writer = HDF5Writer(output_dir; asynchronous = true)
-```
-
 > Note: The `HDF5Writer` in `ClimaDiagnostics` is currently the least developed
 > one. If you need this writer, we can expand it.
 
@@ -288,3 +203,39 @@ ClimaDiagnostics.Writers.write_field!(writer::ClimaDiagnostics.Writers.HDF5Write
 Base.close(writer::ClimaDiagnostics.Writers.HDF5Writer)
 Base.flush(writer::ClimaDiagnostics.Writers.HDF5Writer)
 ```
+
+## Asynchronous writes
+
+The `NetCDFWriter` and the `HDF5Writer` can write their files on a separate task,
+so that the simulation continues while the files are written.
+Turn this on with the keyword argument `asynchronous`:
+
+```julia
+netcdf_writer = NetCDFWriter(space, output_dir; asynchronous = true)
+hdf5_writer = HDF5Writer(output_dir; asynchronous = true)
+```
+
+The writes run at the same time as the simulation only if Julia has a second thread
+in its default thread pool.
+Julia 1.12 and later have one, unless Julia is started with `--threads=1`.
+With Julia 1.10 and 1.11, start Julia with `--threads=2` or more.
+Asynchronous writes also require a thread-safe HDF5 library,
+and the `NetCDFWriter` requires NCDatasets 0.14.12 or later.
+Without them, the writer writes synchronously and warns.
+
+With asynchronous writes:
+
+- The writer keeps two host copies of the output of each diagnostic,
+  so the simulation is at most two outputs of a diagnostic ahead of the files.
+- At the end of `solve!`, the `DiagnosticsCallback` waits until every queued write is finished,
+  and so does a Julia process that exits.
+  To wait at another time, for example before reading the files during a run,
+  call `flush(writer)`.
+- An error in a queued write is thrown by the next call of `write_field!`, `flush`, or `close`
+  on that writer, and the later writes of that writer are skipped.
+- Outputs that are still queued when the process is killed are lost.
+  The `HDF5Writer` gives a file its final name only once the file is complete.
+- A checkpoint, or any other HDF5 call through HDF5.jl, waits while a queued write runs.
+- The `HDF5Writer` writes some outputs synchronously and warns once for each of them:
+  outputs that are not a `ClimaCore.Fields.Field`, fields distributed with MPI,
+  and, on a GPU, fields whose grid has topography or a mask or whose space has points.
