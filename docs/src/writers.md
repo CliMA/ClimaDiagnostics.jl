@@ -102,6 +102,7 @@ ClimaDiagnostics.Writers.NetCDFWriter(space::Spaces.AbstractSpace, output_dir)
 ClimaDiagnostics.Writers.interpolate_field!(writer::ClimaDiagnostics.Writers.NetCDFWriter, field, diagnostic, u, p, t)
 ClimaDiagnostics.Writers.write_field!(writer::ClimaDiagnostics.Writers.NetCDFWriter, field, diagnostic, u, p, t, window_start)
 ClimaDiagnostics.Writers.sync(writer::ClimaDiagnostics.Writers.NetCDFWriter)
+Base.flush(writer::ClimaDiagnostics.Writers.NetCDFWriter)
 Base.close(writer::ClimaDiagnostics.Writers.NetCDFWriter)
 ```
 
@@ -191,7 +192,7 @@ it can be later read and imported using the `InputOutput` module in `ClimaCore`.
 
 The `HDF5Writer` writes one file per variable per timestep. The name of the file
 is determined by the `output_short_name` field of the `ScheduledDiagnostic` that
-is being output.
+is being output and the time.
 
 > Note: The `HDF5Writer` in `ClimaDiagnostics` is currently the least developed
 > one. If you need this writer, we can expand it.
@@ -200,4 +201,41 @@ is being output.
 ClimaDiagnostics.Writers.HDF5Writer
 ClimaDiagnostics.Writers.write_field!(writer::ClimaDiagnostics.Writers.HDF5Writer, field, diagnostic, u, p, t, window_start)
 Base.close(writer::ClimaDiagnostics.Writers.HDF5Writer)
+Base.flush(writer::ClimaDiagnostics.Writers.HDF5Writer)
 ```
+
+## Asynchronous writes
+
+The `NetCDFWriter` and the `HDF5Writer` can write their files on a separate task,
+so that the simulation continues while the files are written.
+Turn this on with the keyword argument `asynchronous`:
+
+```julia
+netcdf_writer = NetCDFWriter(space, output_dir; asynchronous = true)
+hdf5_writer = HDF5Writer(output_dir; asynchronous = true)
+```
+
+The writes run at the same time as the simulation only if Julia has a second thread
+in its default thread pool.
+Julia 1.12 and later have one, unless Julia is started with `--threads=1`.
+With Julia 1.10 and 1.11, start Julia with `--threads=2` or more.
+Asynchronous writes also require a thread-safe HDF5 library,
+and the `NetCDFWriter` requires NCDatasets 0.14.12 or later.
+Without them, the writer writes synchronously and warns.
+
+With asynchronous writes:
+
+- The writer keeps two host copies of the output of each diagnostic,
+  so the simulation is at most two outputs of a diagnostic ahead of the files.
+- At the end of `solve!`, the `DiagnosticsCallback` waits until every queued write is finished,
+  and so does a Julia process that exits.
+  To wait at another time, for example before reading the files during a run,
+  call `flush(writer)`.
+- An error in a queued write is thrown by the next call of `write_field!`, `flush`, or `close`
+  on that writer, and the later writes of that writer are skipped.
+- Outputs that are still queued when the process is killed are lost.
+  The `HDF5Writer` gives a file its final name only once the file is complete.
+- A checkpoint, or any other HDF5 call through HDF5.jl, waits while a queued write runs.
+- The `HDF5Writer` writes some outputs synchronously and warns once for each of them:
+  outputs that are not a `ClimaCore.Fields.Field`, fields distributed with MPI,
+  and, on a GPU, fields whose grid has topography or a mask or whose space has points.

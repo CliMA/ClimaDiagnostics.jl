@@ -3,6 +3,13 @@
 main
 -------
 
+- Add the keyword argument `asynchronous` to `NetCDFWriter` and `HDF5Writer`.
+  With `asynchronous = true`, the writer writes its files on a separate task
+  while the simulation continues.
+  Add `Base.flush` for writers, which returns once the queued writes are finished.
+  The `DiagnosticsCallback` calls `flush` on every writer at the end of `solve!`.
+  PR [#214](https://github.com/CliMA/ClimaDiagnostics.jl/pull/214)
+
 v0.4.1
 -------
 

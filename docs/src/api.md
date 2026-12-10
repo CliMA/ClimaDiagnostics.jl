@@ -52,6 +52,7 @@ ClimaDiagnostics.Writers.interpolate_field!
 ClimaDiagnostics.Writers.write_field!
 ClimaDiagnostics.Writers.default_num_points
 Base.close
+Base.flush
 ```
 
 ## `Interpolators`
