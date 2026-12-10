@@ -60,8 +60,8 @@ end
 
 include("dummy_writer.jl")
 include("dict_writer.jl")
-include("hdf5_writer.jl")
 include("asynchronous_writes.jl")
+include("hdf5_writer.jl")
 include("netcdf_writer.jl")
 
 function __init__()

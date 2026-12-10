@@ -8,6 +8,10 @@ main
   waits until the queued writes are finished. The `DiagnosticsCallback` calls `flush` on
   every writer at the end of `solve!`.
   PR [#NNN](https://github.com/CliMA/ClimaDiagnostics.jl/pull/NNN)
+- Add the keyword argument `asynchronous` to `HDF5Writer`, which writes the
+  files on the task of the asynchronous writes, and gives a file of one output
+  time its final name once it is complete.
+  PR [#NNN](https://github.com/CliMA/ClimaDiagnostics.jl/pull/NNN)
 
 v0.4.1
 -------

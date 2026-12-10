@@ -16,8 +16,7 @@ include("netcdf_writer_coordinates.jl")
 """
     NetCDFWriter
 
-A struct to remap `ClimaCore` `Fields` to rectangular grids and save the output to NetCDF
-files.
+Remap `ClimaCore` `Fields` to rectangular grids and save them to NetCDF files.
 """
 struct NetCDFWriter{
     T,
@@ -111,18 +110,26 @@ function Base.close(writer::NetCDFWriter)
     if isnothing(writes)
         close_files()
     else
-        wait_for_job(submit!(writes, close_files; after_error = true))
+        wait_for_job(submit_write!(writes, close_files; after_error = true))
         writes.unsynced = false
         throw_if_failed(writes; unreported_only = true)
     end
     return nothing
 end
 
+asynchronous_writes_supported(::Type{<:NetCDFWriter}) =
+    pkgversion(NCDatasets) >= v"0.14.12" && hdf5_is_threadsafe()
+
+asynchronous_writes_requirement(
+    ::Type{<:NetCDFWriter},
+) = "NCDatasets 0.14.12 or later and a thread-safe HDF5 library (loaded: NCDatasets $(pkgversion(NCDatasets)), thread-safe HDF5 $(hdf5_is_threadsafe()))"
+
 """
     NetCDFWriter(space, output_dir)
 
-Save a `ScheduledDiagnostic` to a NetCDF file inside the `output_dir` of the simulation by
-performing a pointwise (non-conservative) remapping first.
+Save a `ScheduledDiagnostic` to a NetCDF file inside `output_dir`, after remapping.
+
+The remapping is pointwise (non-conservative).
 
 Keyword arguments
 ==================
@@ -159,9 +166,9 @@ Keyword arguments
   Passed to `ClimaCore.Remapping.Remapper`.
 - `asynchronous`: When `true`, `write_field!` copies the interpolated output to a host
                   array, queues the write, and returns, and one task writes the files of
-                  every asynchronous `NetCDFWriter` while the caller continues. The section
-                  "Asynchronous writes" of the documentation describes `sync`, `flush`,
-                  errors, and requirements. Default: `false`.
+                  every asynchronous writer while the caller continues. The section
+                  "Asynchronous writes of the `NetCDFWriter`" of the documentation
+                  describes `sync`, `flush`, errors, and requirements. Default: `false`.
 """
 function NetCDFWriter(
     space::Spaces.AbstractSpace,
@@ -286,7 +293,7 @@ function NetCDFWriter(
         vpts,
         global_attribs,
         horizontal_method,
-        asynchronous_writes(asynchronous),
+        asynchronous_writes(asynchronous, NetCDFWriter),
     )
 end
 
@@ -376,7 +383,7 @@ function NetCDFWriter(
         vpts,
         global_attribs,
         horizontal_method,
-        asynchronous_writes(asynchronous),
+        asynchronous_writes(asynchronous, NetCDFWriter),
     )
 end
 
@@ -436,7 +443,7 @@ function NetCDFWriter(
         nothing,
         global_attribs,
         horizontal_method,
-        asynchronous_writes(asynchronous),
+        asynchronous_writes(asynchronous, NetCDFWriter),
     )
 end
 
@@ -614,9 +621,10 @@ NVTX.@annotate function write_field!(
         return nothing
     end
 
+    output_dir = abspath(writer.output_dir)
     if space isa Spaces.PointSpace
         value = Array(output)[]
-        submit!(
+        submit_write!(
             writes,
             () -> write_to_file!(
                 writer,
@@ -625,7 +633,8 @@ NVTX.@annotate function write_field!(
                 diagnostic,
                 t,
                 window_start,
-                start_date,
+                start_date;
+                output_dir,
             ),
         )
     else
@@ -634,7 +643,7 @@ NVTX.@annotate function write_field!(
         array =
             space isa Spaces.MultiPointSpace ? vec(host_arrays.arrays[i]) :
             host_arrays.arrays[i]
-        host_arrays.jobs[i] = submit!(
+        host_arrays.jobs[i] = submit_write!(
             writes,
             () -> write_to_file!(
                 writer,
@@ -643,7 +652,8 @@ NVTX.@annotate function write_field!(
                 diagnostic,
                 t,
                 window_start,
-                start_date,
+                start_date;
+                output_dir,
             ),
         )
     end
@@ -659,10 +669,13 @@ end
         diagnostic,
         t,
         window_start,
-        start_date,
+        start_date;
+        output_dir = writer.output_dir,
     )
 
 Append `interpolated_field`, a host array or a number, to the file of `diagnostic`.
+
+The file is inside `output_dir`.
 """
 function write_to_file!(
     writer::NetCDFWriter,
@@ -671,20 +684,18 @@ function write_to_file!(
     diagnostic,
     t,
     window_start,
-    start_date,
+    start_date;
+    output_dir = writer.output_dir,
 )
     FT = Spaces.undertype(space)
 
-    if writer.z_sampling_method isa RealPressureLevelsMethod
-        output_path = joinpath(
-            writer.output_dir,
-            "$(output_short_name(diagnostic))_pressure.nc",
-        )
-    else
-        output_path =
-            joinpath(writer.output_dir, "$(output_short_name(diagnostic)).nc")
-    end
-    if !haskey(writer.open_files, output_path)
+    file_name =
+        writer.z_sampling_method isa RealPressureLevelsMethod ?
+        "$(output_short_name(diagnostic))_pressure.nc" :
+        "$(output_short_name(diagnostic)).nc"
+    key = joinpath(writer.output_dir, file_name)
+    output_path = joinpath(output_dir, file_name)
+    if !haskey(writer.open_files, key)
         # Append or write a new file
         open_mode = isfile(output_path) ? "a" : "c"
         if isnothing(writer.global_attribs)
@@ -696,10 +707,10 @@ function write_to_file!(
                 attrib = writer.global_attribs,
             )
         end
-        writer.open_files[output_path] = ds
+        writer.open_files[key] = ds
     end
 
-    nc = writer.open_files[output_path]
+    nc = writer.open_files[key]
 
     t isa ITime && check_start_date(t, start_date)
     window_start isa ITime && check_start_date(window_start, start_date)
@@ -811,9 +822,10 @@ end
 """
     time_units_and_calendar(start_date)
 
-Return the `units` attribute of the `time` coordinate and, if there is a `start_date`, its
-`calendar` attribute. With a `start_date`, times are seconds since `start_date`, so they can
-be decoded as dates.
+Return the `units` and `calendar` attributes of the `time` coordinate.
+
+The `calendar` attribute is returned only with a `start_date`. With a `start_date`,
+times are seconds since `start_date`, so they can be decoded as dates.
 """
 time_units_and_calendar(::Nothing) = (; units = "s")
 function time_units_and_calendar(start_date::Dates.DateTime)
@@ -838,10 +850,10 @@ end
         start_date,
     )
 
-Return the `var`iable stored in `nc` and the current temporal size, or if the
-`var`iable does not exist, then initialize and store the variable in `nc` with
-attributes about the `var`iable, and return the new NetCDF variable and 0 as the
-temporal size.
+Return the variable of `diagnostic` stored in `nc` and its current temporal size.
+
+If the variable does not exist, initialize and store it in `nc` with its
+attributes, and return the new NetCDF variable and 0 as the temporal size.
 """
 function get_var_and_t_index!(
     nc,
@@ -904,7 +916,8 @@ end
 """
     sync(writer::NetCDFWriter)
 
-Call `NCDatasets.sync` on all the files in the `writer.unsynced_datasets` list.
+Call `NCDatasets.sync` on the files in `writer.unsynced_datasets`.
+
 `NCDatasets.sync` ensures that the values are written to file.
 
 If `writer` writes asynchronously, queue the sync after the queued writes and return.
@@ -916,7 +929,7 @@ function sync(writer::NetCDFWriter)
     else
         throw_if_failed(writes)
         if writes.unsynced
-            submit!(writes, () -> sync_files!(writer))
+            submit_write!(writes, () -> sync_files!(writer))
             writes.unsynced = false
         end
     end
@@ -932,8 +945,7 @@ end
 """
     flush(writer::NetCDFWriter)
 
-Return once the queued writes and syncs of `writer` have finished, and throw the first error
-of these writes.
+Return once the queued writes and syncs of `writer` finish, and throw their first error.
 
 A synchronous `writer` has no queued writes, and `flush` returns at once.
 """

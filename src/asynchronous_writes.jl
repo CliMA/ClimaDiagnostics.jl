@@ -1,20 +1,20 @@
+import ClimaCore.InputOutput: HDF5
 import HDF5_jll
-import NCDatasets
 
 """
     WriteQueue
 
 Jobs that one task runs in the order in which they were submitted.
 
-Every `NetCDFWriter` constructed with `asynchronous = true` submits its writes to the same
-`WriteQueue`, and its task makes every call of these writers into the NetCDF library.
+Every `NetCDFWriter` and `HDF5Writer` with asynchronous writes submits its
+writes to the same `WriteQueue`, and its task runs them.
 """
 mutable struct WriteQueue
     """Jobs submitted and not yet taken by the task."""
     jobs::Channel{Any}
 
-    """Task that runs the jobs, or `nothing` before the first submission and after the task
-    stopped."""
+    """Task that runs the jobs, or `nothing` before the first submission and
+    after the task stopped."""
     task::Union{Nothing, Task}
 
     """Lock of the counters of the queue and of the exceptions of every
@@ -36,8 +36,9 @@ const WRITE_QUEUE = Ref{WriteQueue}()
 """
     HostArrays
 
-Two host arrays that hold the output of one diagnostic in turn, with the number of the job
-that last read each of them.
+Two host arrays that hold the outputs of one diagnostic in turn.
+
+`jobs` holds the number of the job that last read each array.
 """
 mutable struct HostArrays{A <: Array}
     arrays::NTuple{2, A}
@@ -54,7 +55,7 @@ HostArrays(output) = HostArrays(
 """
     AsynchronousWrites
 
-State of a `NetCDFWriter` that submits its writes to the `WriteQueue`.
+State of a writer that submits its writes to the `WriteQueue`.
 """
 mutable struct AsynchronousWrites
     """`HostArrays` of each diagnostic."""
@@ -76,8 +77,7 @@ end
 """
     hdf5_is_threadsafe()
 
-Return whether the HDF5 library of the NetCDF library serializes calls from different
-threads.
+Return whether the loaded HDF5 library serializes calls from different threads.
 """
 function hdf5_is_threadsafe()
     threadsafe = Ref{UInt32}(0)
@@ -91,33 +91,45 @@ function hdf5_is_threadsafe()
 end
 
 """
-    asynchronous_writes_supported()
+    asynchronous_writes_supported(W::Type)
 
-Return whether the loaded NCDatasets and HDF5 libraries serialize calls from different
-threads, as asynchronous writes require.
+Return whether the loaded libraries support asynchronous writes of `W`.
 """
-asynchronous_writes_supported() =
-    pkgversion(NCDatasets) >= v"0.14.12" && hdf5_is_threadsafe()
+function asynchronous_writes_supported end
 
 """
-    asynchronous_writes(asynchronous)
+    asynchronous_writes_requirement(W::Type)
 
-Return a new `AsynchronousWrites` if `asynchronous` is `true` and the loaded libraries
-support asynchronous writes, and `nothing` otherwise.
+Return the libraries that asynchronous writes of `W` require, as text.
+
+The text also states the loaded versions.
 """
-function asynchronous_writes(asynchronous)
+function asynchronous_writes_requirement end
+
+"""
+    asynchronous_writes(asynchronous, W::Type)
+
+Return the state of asynchronous writes of a writer of type `W`, or `nothing`.
+
+`nothing` means that the writer writes synchronously: `asynchronous` is `false`,
+or the loaded libraries do not support asynchronous writes of `W`, which a
+warning reports.
+"""
+function asynchronous_writes(asynchronous, W::Type)
     asynchronous || return nothing
-    if !asynchronous_writes_supported()
+    if !asynchronous_writes_supported(W)
         @warn(
-            "The NetCDFWriter writes synchronously, because asynchronous writes require NCDatasets 0.14.12 or later and a thread-safe HDF5 library (loaded: NCDatasets $(pkgversion(NCDatasets)), thread-safe HDF5 $(hdf5_is_threadsafe())).",
+            "The $(nameof(W)) writes synchronously, because its asynchronous writes require $(asynchronous_writes_requirement(W)).",
             maxlog = 1,
+            _id = Symbol(nameof(W), :_without_library_support),
         )
         return nothing
     end
     if Threads.nthreads(:default) == 1 && Threads.threadpool() == :default
         @warn(
-            "The NetCDFWriter writes asynchronously, but the default thread pool has no thread other than the current one, so the writes do not run concurrently with the caller. Start Julia with `--threads=2` or more.",
+            "The $(nameof(W)) writes asynchronously, but the default thread pool has no thread other than the current one, so the writes do not run concurrently with the caller. Start Julia with `--threads=2` or more.",
             maxlog = 1,
+            _id = Symbol(nameof(W), :_without_spare_thread),
         )
     end
     return AsynchronousWrites(Dict{Any, HostArrays}(), false, 0, nothing, false)
@@ -144,12 +156,14 @@ end
 """
     submit!(writes::AsynchronousWrites, f; after_error = false)
 
-Submit `f`, a function without arguments, to the `WriteQueue` for the writer with state
-`writes`, and return the number of the job.
+Submit `f` to the `WriteQueue` for the writer with state `writes`.
 
-The job does not run if an earlier job of the same writer threw, unless `after_error` is
-`true`. An exception thrown by `f` is kept in `writes`. Unless `after_error` is `true`, a
-kept exception is thrown here instead of submitting `f`.
+`f` is a function without arguments. Return the number of the job.
+
+The job does not run if an earlier job of the same writer threw, unless
+`after_error` is `true`. An exception thrown by `f` is kept in `writes`. Unless
+`after_error` is `true`, a kept exception is thrown here instead of submitting
+`f`.
 """
 function submit!(writes::AsynchronousWrites, f; after_error = false)
     after_error || throw_if_failed(writes)
@@ -162,6 +176,25 @@ function submit!(writes::AsynchronousWrites, f; after_error = false)
         writes.last_job = queue.submitted
         return queue.submitted
     end
+end
+
+"""
+    submit_write!(writes::AsynchronousWrites, f; after_error = false)
+
+Submit `f`, a write of the writer with state `writes`, as `submit!` does.
+
+The job calls `f` while it holds the lock of HDF5.jl, `HDF5.API.liblock`, after
+it turns off the printing of HDF5 error stacks on its thread.
+"""
+submit_write!(writes::AsynchronousWrites, f; after_error = false) =
+    submit!(writes, () -> locked_write(f); after_error)
+
+function locked_write(f)
+    lock(HDF5.API.liblock) do
+        disable_hdf5_error_printing()
+        f()
+    end
+    return nothing
 end
 
 """
@@ -192,7 +225,7 @@ function run_jobs(queue::WriteQueue)
         end
     catch err
         @error(
-            "The task of the asynchronous NetCDF writes stopped. The next write or wait starts a new task.",
+            "The task of the asynchronous writes stopped. The next write or wait starts a new task.",
             exception = (err, catch_backtrace())
         )
     finally
@@ -209,7 +242,6 @@ function run_job(writes::AsynchronousWrites, f, after_error)
     failed = lock(() -> !isnothing(writes.exception), queue.condition)
     failed && !after_error && return nothing
     try
-        disable_hdf5_error_printing()
         f()
     catch err
         captured = CapturedException(err, catch_backtrace())
@@ -223,9 +255,10 @@ end
 """
     wait_for_job(n)
 
-Return once the job number `n` of the `WriteQueue`, and every job before it, has finished.
+Return once the jobs of the `WriteQueue` up to the job number `n` are finished.
 
-If the task of the `WriteQueue` stopped, start a new one for the jobs not yet run.
+If the task of the `WriteQueue` stopped, start a new one for the jobs not yet
+run.
 """
 function wait_for_job(n)
     queue = WRITE_QUEUE[]
@@ -252,8 +285,9 @@ end
 """
     throw_if_failed(writes::AsynchronousWrites; unreported_only = false)
 
-Throw the exception kept in `writes`, if any. With `unreported_only = true`, throw it only
-if it was not thrown before.
+Throw the exception kept in `writes`, if there is one.
+
+With `unreported_only = true`, throw it only if it was not thrown before.
 """
 function throw_if_failed(writes::AsynchronousWrites; unreported_only = false)
     exception = lock(WRITE_QUEUE[].condition) do
@@ -272,9 +306,10 @@ end
 """
     host_array!(writes::AsynchronousWrites, diagnostic, output)
 
-Copy `output` to the host array of `diagnostic` that the next write reads, once the job
-that last read that array has finished, and return the `HostArrays` and the index of the
-array.
+Copy `output` to the next host array of `diagnostic`.
+
+Return the `HostArrays` and the index of that array. The copy waits until the
+job that last read the array is finished.
 """
 function host_array!(writes::AsynchronousWrites, diagnostic, output)
     host_arrays = get!(() -> HostArrays(output), writes.host_arrays, diagnostic)
