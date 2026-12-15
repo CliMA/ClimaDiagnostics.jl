@@ -30,7 +30,11 @@ To create a `NetCDFWriter`, you need to specify the source `ClimaCore` `Space`
 and the output directory where the files should be saved. By default, the
 `NetCDFWriter` appends to existing files and create new ones if they do not
 exist. The `NetCDFWriter` does not overwrite existing data and will error out if
-existing data is inconsistent with the new one.
+existing data is inconsistent with the new one. The exception is an output
+that has the same timestamp as the last output in the file. It replaces that
+output. This happens, for example, when
+[`ClimaDiagnostics.reinitialize!`](@ref) rewrites the first output after a
+restart.
 
 Optionally (recommended), you can pass an optional argument `start_date`, which
 sets the units and calendar of `time`. Following the CF conventions, `time` has

@@ -35,6 +35,31 @@ page.
 
 This is pretty much all that you need to know about step 2.
 
+### What if the state changes after the diagnostics are initialized?
+
+When diagnostics are initialized, their first output is written from the state
+and cache that the integrator has at that point.
+
+You might change the state or the cache after that and before the first step.
+For example, you might restore a checkpoint into a simulation that is already
+built. The output then no longer describes the state the simulation starts
+from. Call [`ClimaDiagnostics.reinitialize!`](@ref) to compute and output it
+again.
+
+```julia
+import ClimaDiagnostics
+
+# ... restore the state and the cache of the integrator ...
+#
+# Compute and output the diagnostics again
+ClimaDiagnostics.reinitialize!(integrator)
+```
+
+`reinitialize!` computes the diagnostics from the state and the cache as they
+are. It is up to you to make the cache consistent with the state before calling
+it. If you do not have an integrator, call
+`ClimaDiagnostics.reinitialize!(diagnostics_handler, state, cache, time)`.
+
 ### What if I do not have an integrator?
 
 `ClimaDiagnostics` does not assume that you are working with an integrator
@@ -451,4 +476,3 @@ diagnostics:
 ```
 It is typically a good idea to add the default diagnostics to the set of
 YAML-specified ones.
-
