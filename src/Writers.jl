@@ -11,6 +11,7 @@ Writers can implement:
 - `interpolate_field!`
 - `write_field!`
 - `Base.close`
+- `Base.flush`
 - `sync`
 """
 module Writers
@@ -48,9 +49,25 @@ function sync(writer::AbstractWriter)
     return nothing
 end
 
+"""
+    flush(writer::AbstractWriter)
+
+Return once every output passed to `writer` is written.
+"""
+function Base.flush(writer::AbstractWriter)
+    return nothing
+end
+
 include("dummy_writer.jl")
 include("dict_writer.jl")
+include("asynchronous_writes.jl")
 include("hdf5_writer.jl")
 include("netcdf_writer.jl")
+
+function __init__()
+    WRITE_QUEUE[] = WriteQueue()
+    atexit(wait_for_queued_jobs)
+    return nothing
+end
 
 end
