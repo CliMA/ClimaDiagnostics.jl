@@ -4,7 +4,10 @@ import ClimaTimeSteppers
 import ClimaCore: Grids
 
 import ..Interpolators:
-    interpolate_to_pressure_coords, interpolate_to_pressure_coords!, update!
+    interpolate_to_pressure_coords,
+    interpolate_to_pressure_coords!,
+    update!,
+    force_update!
 import .Schedules: DivisorSchedule, EveryDtSchedule
 import .Writers:
     interpolate_field!, write_field!, sync, AbstractWriter, NetCDFWriter
@@ -488,13 +491,27 @@ NVTX.@annotate function orchestrate_diagnostics(
 end
 
 """
+    DiagnosticsAffect(diagnostics_handler)
+
+The `affect!` of a `DiagnosticsCallback`.
+
+Calling it with an integrator runs `orchestrate_diagnostics` with
+`diagnostics_handler`.
+"""
+struct DiagnosticsAffect{DH <: DiagnosticsHandler}
+    diagnostics_handler::DH
+end
+
+(affect::DiagnosticsAffect)(integrator) =
+    orchestrate_diagnostics(integrator, affect.diagnostics_handler)
+
+"""
     DiagnosticsCallback(diagnostics_handler::DiagnosticsHandler)
 
 Translate a `DiagnosticsHandler` into a SciML callback ready to be used.
 """
 function DiagnosticsCallback(diagnostics_handler::DiagnosticsHandler)
-    sciml_callback(integrator) =
-        orchestrate_diagnostics(integrator, diagnostics_handler)
+    sciml_callback = DiagnosticsAffect(diagnostics_handler)
 
     # ClimaTimeSteppers.DiscreteCallback checks if the given condition is true at the end of each
     # step. So, we set a condition that is always true, the callback is called at the end of
@@ -549,6 +566,66 @@ function IntegratorWithDiagnostics(
     Accessors.@reset integrator.callback = callback
 
     return integrator
+end
+
+"""
+    reinitialize!(diagnostics_handler::DiagnosticsHandler, Y, p, t)
+
+Recompute the diagnostics from `(Y, p, t)` and output them again.
+
+A `DiagnosticsHandler` writes its first output from the state it is constructed with. Call
+`reinitialize!` when the state or the cache change after that and before the first step. One
+example is restoring a checkpoint into an existing simulation. The output that the
+constructor wrote at `t` is replaced.
+
+The diagnostics are computed from `Y` and `p` as they are. The cache `p` has to be
+consistent with the state `Y` when this is called. In a distributed simulation, call it on
+every process.
+"""
+function reinitialize!(diagnostics_handler::DiagnosticsHandler, Y, p, t)
+    (; scheduled_diagnostics, scheduled_diagnostics_keys, storage) =
+        diagnostics_handler
+
+    writers = (diag.output_writer for diag in scheduled_diagnostics)
+    for writer in unique(objectid, writers)
+        writer isa NetCDFWriter || continue
+        (; z_sampling_method) = writer
+        z_sampling_method isa RealPressureLevelsMethod || continue
+        # A restart changes the pressure but not `t`, so `update!` would skip it
+        force_update!(z_sampling_method.pfull_intp, t)
+    end
+
+    for diag_index in scheduled_diagnostics_keys
+        diag = scheduled_diagnostics[diag_index]
+        isnothing(diag.reduction_time_func) || continue
+
+        field = storage[diag_index]
+        compute_field!(field, diag, Y, p, t)
+        interpolate_field!(diag.output_writer, field, diag, Y, p, t)
+        write_field!(diag.output_writer, field, diag, Y, p, t, t)
+    end
+    return nothing
+end
+
+"""
+    reinitialize!(integrator)
+
+Call `reinitialize!` on the `DiagnosticsHandler` of each `DiagnosticsCallback` in
+`integrator.callback.discrete_callbacks`, with the state `integrator.u`, the cache
+`integrator.p`, and the time `integrator.t`.
+"""
+function reinitialize!(integrator)
+    for callback in integrator.callback.discrete_callbacks
+        affect! = callback.affect!
+        affect! isa DiagnosticsAffect || continue
+        reinitialize!(
+            affect!.diagnostics_handler,
+            integrator.u,
+            integrator.p,
+            integrator.t,
+        )
+    end
+    return nothing
 end
 
 """

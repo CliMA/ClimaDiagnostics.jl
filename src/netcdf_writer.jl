@@ -543,6 +543,10 @@ The target file is determined by `output_short_name(diagnostic)`. If the target 
 exists, append to it. If not, create a new file. If the file does not contain dimensions,
 they are added the first time something is written.
 
+If the output has the same timestamp as the last output in the file, it replaces that
+output. This happens, for example, when `reinitialize!` rewrites the first output after
+a restart.
+
 Time handling, where `window_start` is the start of the output window that ends at `t`:
 - For reduced diagnostics: timestamps are stored at `window_start`, with time_bnds showing
   [window_start, t].
@@ -680,6 +684,11 @@ NVTX.@annotate function write_field!(
     # - For instantaneous diagnostics: store time as the current time, with
     #   time_bnds showing [previous_time, current_time].
     isa_time_reduction = !isnothing(diagnostic.reduction_time_func)
+    time = isa_time_reduction ? float(window_start) : float(t)
+    if temporal_size > 0 &&
+       NCDatasets.variable(nc, "time")[temporal_size] == time
+        time_index = temporal_size
+    end
     append_time_values!(nc, isa_time_reduction, time_index, t, window_start)
 
     colons = ntuple(_ -> Colon(), length(dim_names))

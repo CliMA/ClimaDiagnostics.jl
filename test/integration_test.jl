@@ -421,3 +421,137 @@ for (space, space_name) in spaces_test_list
         end
     end
 end
+
+function read_output(path, short_name)
+    return NCDatasets.NCDataset(path) do nc
+        (nc["time"].var[:], Array(nc[short_name].var))
+    end
+end
+
+@testset "reinitialize!" begin
+    mktempdir() do reference_dir
+        mktempdir() do output_dir
+            reference_dir = ClimaComms.bcast(context, reference_dir)
+            output_dir = ClimaComms.bcast(context, output_dir)
+
+            reference = setup_integrator(reference_dir; context)
+            ClimaTimeSteppers.solve!(reference)
+
+            integrator = setup_integrator(output_dir; context)
+            # The problem is linear, so doubling the state doubles the
+            # diagnostics of the state at every time
+            integrator.u.my_var .*= 2
+            ClimaDiagnostics.reinitialize!(integrator)
+            ClimaTimeSteppers.solve!(integrator)
+
+            if ClimaComms.iamroot(context)
+                for name in ("YO_1it_inst", "YO_2it_average", "YO_3s_inst")
+                    times, values =
+                        read_output(joinpath(output_dir, "$name.nc"), "YO")
+                    reference_times, reference_values =
+                        read_output(joinpath(reference_dir, "$name.nc"), "YO")
+                    @test times == reference_times
+                    @test values == 2 .* reference_values
+                end
+            end
+            reader = ClimaCore.InputOutput.HDF5Reader(
+                joinpath(output_dir, "YO_1it_inst_0.0.h5"),
+                context,
+            )
+            @test all(
+                ==(2),
+                parent(ClimaCore.InputOutput.read_field(reader, "YO_1it_inst")),
+            )
+            close(reader)
+        end
+    end
+end
+
+@testset "reinitialize! with pressure diagnostics" begin
+    t0 = 0.0
+    z = copy(ClimaCore.Fields.coordinate_field(spherical_shell_space).z)
+
+    pressure(scale_height) = @. 1e5 * exp(-z / scale_height)
+    initial_pressure = pressure(2.5)
+    restored_pressure = pressure(2.0)
+
+    # Return a `DiagnosticsHandler` with an instantaneous diagnostic of `z` on
+    # the pressure levels of `pfull`, and its `NetCDFWriter`. Constructing the
+    # handler writes the output at `t0` to `zc_inst_pressure.nc` in `output_dir`
+    function setup_pressure_handler(output_dir, pfull)
+        z_sampling_method = ClimaDiagnostics.Writers.RealPressureLevelsMethod(
+            pfull,
+            t0;
+            pressure_levels = [6e4, 3e4, 1e4],
+        )
+        writer = ClimaDiagnostics.Writers.NetCDFWriter(
+            ClimaDiagnostics.Writers.pressure_space(z_sampling_method),
+            output_dir;
+            num_points = (10, 20, 30),
+            z_sampling_method,
+        )
+
+        function compute_z!(out, u, p, t)
+            if isnothing(out)
+                return u.z
+            else
+                out .= u.z
+                return nothing
+            end
+        end
+
+        diagnostic = ClimaDiagnostics.ScheduledDiagnostic(
+            variable = ClimaDiagnostics.DiagnosticVariable(;
+                compute! = compute_z!,
+                short_name = "zc",
+            ),
+            output_writer = writer,
+            output_short_name = "zc_inst",
+        )
+        handler = ClimaDiagnostics.DiagnosticsHandler(
+            [diagnostic],
+            (; z),
+            nothing,
+            t0;
+            dt = 1.0,
+        )
+        return handler, writer
+    end
+
+    mktempdir() do expected_dir
+        mktempdir() do output_dir
+            expected_dir = ClimaComms.bcast(context, expected_dir)
+            output_dir = ClimaComms.bcast(context, output_dir)
+
+            # The output that `reinitialize!` should produce, from a handler
+            # constructed with the restored pressure
+            _, expected_writer =
+                setup_pressure_handler(expected_dir, restored_pressure)
+            close(expected_writer)
+
+            # A handler constructed with the initial pressure, which is then
+            # restored in place without changing `t`
+            pfull = copy(initial_pressure)
+            handler, writer = setup_pressure_handler(output_dir, pfull)
+            path = joinpath(output_dir, "zc_inst_pressure.nc")
+            ClimaDiagnostics.Writers.sync(writer)
+            if ClimaComms.iamroot(context)
+                _, stale_values = read_output(path, "zc")
+            end
+            pfull .= restored_pressure
+            ClimaDiagnostics.reinitialize!(handler, (; z), nothing, t0)
+            close(writer)
+
+            if ClimaComms.iamroot(context)
+                times, values = read_output(path, "zc")
+                expected_times, expected_values = read_output(
+                    joinpath(expected_dir, "zc_inst_pressure.nc"),
+                    "zc",
+                )
+                @test times == expected_times == [t0]
+                @test values == expected_values
+                @test values != stale_values
+            end
+        end
+    end
+end

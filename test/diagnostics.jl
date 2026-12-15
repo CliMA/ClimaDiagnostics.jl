@@ -252,3 +252,85 @@ end
     @test occursin("DiagnosticsHandler", out_summary)
     @test !occursin('\n', out_summary)
 end
+
+@testset "reinitialize!" begin
+    t0 = 0.0
+    tf = 1.0
+    dt = 0.1
+    space = ColumnCenterFiniteDifferenceSpace()
+
+    function compute_my_var!(out, u, p, t)
+        if isnothing(out)
+            return copy(u.my_var)
+        else
+            out .= u.my_var
+            return nothing
+        end
+    end
+    my_var = ClimaDiagnostics.DiagnosticVariable(;
+        compute! = compute_my_var!,
+        short_name = "YO",
+        long_name = "YO YO",
+    )
+
+    # A state of ones, its ODE problem, and diagnostics of the state with and
+    # without a time reduction
+    function problem_and_diagnostics()
+        (prob, algo), _ = create_problem(space; t0, tf)
+        dict_writer = Writers.DictWriter()
+        diagnostics = [
+            ClimaDiagnostics.ScheduledDiagnostic(
+                variable = my_var,
+                output_writer = dict_writer,
+            ),
+            ClimaDiagnostics.ScheduledDiagnostic(
+                variable = my_var,
+                output_writer = dict_writer,
+                reduction_time_func = +,
+                output_schedule_func = Schedules.DivisorSchedule(5),
+                pre_output_hook! = ClimaDiagnostics.average_pre_output_hook!,
+            ),
+        ]
+        return prob, algo, diagnostics, dict_writer
+    end
+
+    # The handler is constructed after the state is changed
+    prob, algo, diagnostics, expected = problem_and_diagnostics()
+    (; u0, p) = prob
+    u0.my_var .= 2
+    handler = ClimaDiagnostics.DiagnosticsHandler(diagnostics, u0, p, t0; dt)
+    diag_cb = ClimaDiagnostics.DiagnosticsCallback(handler)
+    ClimaTimeSteppers.solve(prob, algo; dt, callback = diag_cb)
+    @test length(expected.dict) == 2
+
+    # The handler is constructed before the state is changed
+    prob, algo, diagnostics, dict_writer = problem_and_diagnostics()
+    (; u0, p) = prob
+    inst_name = ScheduledDiagnostics.output_short_name(diagnostics[1])
+    handler = ClimaDiagnostics.DiagnosticsHandler(diagnostics, u0, p, t0; dt)
+    u0.my_var .= 2
+    ClimaDiagnostics.reinitialize!(handler, u0, p, t0)
+    # A time reduction has no output before its first window ends
+    @test only(keys(dict_writer)) == inst_name
+    diag_cb = ClimaDiagnostics.DiagnosticsCallback(handler)
+    ClimaTimeSteppers.solve(prob, algo; dt, callback = diag_cb)
+    @test dict_writer.dict == expected.dict
+
+    # With two handlers on one integrator. The handler of the average comes
+    # first, so `reinitialize!` has to go on to the second handler to
+    # reinitialize anything. `init` also adds a callback that `reinitialize!`
+    # has to skip
+    prob, algo, diagnostics, dict_writer = problem_and_diagnostics()
+    (; u0, p) = prob
+    handlers = map(reverse(diagnostics)) do diagnostic
+        ClimaDiagnostics.DiagnosticsHandler([diagnostic], u0, p, t0; dt)
+    end
+    callbacks = ClimaTimeSteppers.CallbackSet(
+        ClimaDiagnostics.DiagnosticsCallback.(handlers)...,
+    )
+    integrator = ClimaTimeSteppers.init(prob, algo; dt, callback = callbacks)
+    integrator.u.my_var .= 2
+    ClimaDiagnostics.reinitialize!(integrator)
+    ClimaTimeSteppers.solve!(integrator)
+    @test dict_writer.dict == expected.dict
+end

@@ -345,7 +345,7 @@ end
     )
     Writers.interpolate_field!(writer, field, diagnostic, u, p, t)
     Writers.write_field!(writer, field, diagnostic, u, p, t, 0.0)
-    Writers.write_field!(writer, field, diagnostic, u, p, t, t)
+    Writers.write_field!(writer, field, diagnostic, u, p, 2t, t)
 
     @test writer.unsynced_datasets ==
           Set((writer.open_files[joinpath(output_dir, "my_short_name.nc")],))
@@ -427,7 +427,7 @@ end
         diagnostic_novert,
         u,
         p,
-        t,
+        2t,
         t,
     )
 
@@ -488,7 +488,7 @@ end
         hypsography_diagnostic,
         space_with_hypsography_u,
         p,
-        t,
+        2t,
         t,
     )
 
@@ -550,7 +550,7 @@ end
         xyboxdiagnostic,
         xyboxu,
         p,
-        t,
+        2t,
         t,
     )
 
@@ -610,7 +610,7 @@ end
         longlatboxdiagnostic,
         longlatboxu,
         p,
-        t,
+        2t,
         t,
     )
 
@@ -660,7 +660,7 @@ end
         )
         Writers.write_field!(colwriter, colfield, coldiagnostic, colu, p, t, t)
         # Write a second time, to check consistency
-        Writers.write_field!(colwriter, colfield, coldiagnostic, colu, p, t, t)
+        Writers.write_field!(colwriter, colfield, coldiagnostic, colu, p, 2t, t)
         NCDatasets.NCDataset(
             joinpath(output_dir, "my_short_name_c$(i).nc"),
         ) do nc
@@ -721,7 +721,7 @@ end
         col_from_3d_diagnostic,
         colu_for_3d_writer,
         p,
-        t,
+        2t,
         t,
     )
     NCDatasets.NCDataset(
@@ -773,7 +773,7 @@ end
         point_diagnostic,
         point_u,
         p,
-        t,
+        2t,
         t,
     )
     close(point_writer)
@@ -829,7 +829,7 @@ end
         horizontal_diagnostic,
         horizontal_u,
         p,
-        t,
+        2t,
         t,
     )
     close(horizontal_writer)
@@ -893,7 +893,7 @@ end
         multi_col_diagnostic,
         multi_col_u,
         p,
-        t,
+        2t,
         t,
     )
     close(multi_col_writer)
@@ -954,15 +954,15 @@ end
         t,
     )
     # Write twice to check that the z dimension is consistent across writes
-    for _ in 1:2
+    for t_write in (t, 2t)
         Writers.write_field!(
             multi_col_face_writer,
             multi_col_face_field,
             multi_col_face_diagnostic,
             multi_col_face_u,
             p,
-            t,
-            t,
+            t_write,
+            t_write,
         )
     end
     close(multi_col_face_writer)
@@ -1070,7 +1070,7 @@ end
         multi_point_diagnostic,
         multi_point_u,
         p,
-        t,
+        2t,
         t,
     )
     close(multi_point_writer)
@@ -1108,16 +1108,20 @@ end
     Profile.@profile Writers.write_field!(writer, field, diagnostic, u, p, t, t)
     ProfileCanvas.html_file("flame_write_netcdf.html", Profile.fetch())
 
-    # Benchmark write
-    timing_write_field = @benchmark Writers.write_field!(
-        $writer,
-        $field,
-        $diagnostic,
-        $u,
-        $p,
-        $t,
-        $t,
-    )
+    # Benchmark write, at a new time on every call so that each one is appended
+    write_time = Ref(2t)
+    timing_write_field = @benchmark begin
+        $write_time[] += 1
+        Writers.write_field!(
+            $writer,
+            $field,
+            $diagnostic,
+            $u,
+            $p,
+            $write_time[],
+            $write_time[],
+        )
+    end
 
     # Compare against pure NCDatasets
     function add_nc(nc, outarray, p)
@@ -1403,6 +1407,93 @@ end
     end
 end
 
+@testset "NetCDFWriter one output per time" begin
+    function compute!(out, u, p, t)
+        if isnothing(out)
+            return u.field
+        else
+            out .= u.field
+        end
+    end
+
+    function writer_and_diagnostic(output_short_name; kwargs...)
+        writer = Writers.NetCDFWriter(
+            space,
+            output_dir;
+            num_points = (NUM, 2NUM, 3NUM),
+            start_date,
+        )
+        diagnostic = ClimaDiagnostics.ScheduledDiagnostic(;
+            variable = ClimaDiagnostics.DiagnosticVariable(;
+                compute!,
+                short_name = "ABC",
+            ),
+            output_short_name,
+            output_writer = writer,
+            kwargs...,
+        )
+        return writer, diagnostic
+    end
+
+    function write_value!(writer, diagnostic, value, t, window_start = t)
+        field .= value
+        Writers.interpolate_field!(writer, field, diagnostic, u, p, t)
+        Writers.write_field!(writer, field, diagnostic, u, p, t, window_start)
+    end
+
+    # The times in the file and the value of each output, which is uniform
+    function times_and_values(output_short_name)
+        path = joinpath(output_dir, "$output_short_name.nc")
+        NCDatasets.NCDataset(path) do nc
+            (nc["time"].var[:], round.(Int, nc["ABC"][:, 1, 1, 1]))
+        end
+    end
+
+    space = SphericalShellSpace(FT = Float32)
+    field = copy(Fields.coordinate_field(space).z)
+
+    NUM = 10
+
+    start_date = Dates.DateTime(2010, 1, 1)
+
+    u = (; field)
+    p = (; start_date = start_date)
+
+    all_times = (
+        ("float", (10.0, 20.0, 30.0)),
+        ("itime", ITime.((10.0, 20.0, 30.0); epoch = start_date)),
+    )
+    for (name, (t1, t2, t3)) in all_times
+        inst_name = "one_output_inst_$name"
+        writer, diagnostic = writer_and_diagnostic(inst_name)
+        write_value!(writer, diagnostic, 1, t1)
+        # Replaces the output at the same time
+        write_value!(writer, diagnostic, 2, t1)
+        # Appends at a later time
+        write_value!(writer, diagnostic, 3, t2)
+        close(writer)
+        @test times_and_values(inst_name) == ([10.0, 20.0], [2, 3])
+
+        # The same holds for a writer that reopens the file
+        writer, diagnostic = writer_and_diagnostic(inst_name)
+        write_value!(writer, diagnostic, 4, t2)
+        write_value!(writer, diagnostic, 5, t3)
+        close(writer)
+        @test times_and_values(inst_name) == ([10.0, 20.0, 30.0], [2, 4, 5])
+
+        # A time reduction is saved at the start of its window, so two outputs
+        # of one window are at the same time
+        reduced_name = "one_output_reduced_$name"
+        writer, diagnostic =
+            writer_and_diagnostic(reduced_name; reduction_time_func = (+))
+        write_value!(writer, diagnostic, 1, t2, t1)
+        write_value!(writer, diagnostic, 2, t3, t1)
+        write_value!(writer, diagnostic, 3, t3, t2)
+        close(writer)
+        @test times_and_values(reduced_name) == ([10.0, 20.0], [2, 3])
+    end
+end
+
 @testset "NetCDFWriter different horizontal points" begin
     NUM = 10
 
@@ -1472,7 +1563,7 @@ end
         for (writ, diag) in combinations
             Writers.interpolate_field!(writ, field, diag, u, p, t)
             Writers.write_field!(writ, field, diag, u, p, t, t)
-            Writers.write_field!(writ, field, diag, u, p, t, t)
+            Writers.write_field!(writ, field, diag, u, p, 2t, t)
         end
 
         NCDatasets.NCDataset(
@@ -1574,7 +1665,7 @@ end
             diagnostics,
             horizontal_u,
             p,
-            t,
+            2t,
             t,
         )
     end
@@ -1639,7 +1730,7 @@ end
 
     Writers.interpolate_field!(writer, field, diagnostic, u, p, t)
     Writers.write_field!(writer, field, diagnostic, u, p, t, t)
-    Writers.write_field!(writer, field, diagnostic, u, p, t, t)
+    Writers.write_field!(writer, field, diagnostic, u, p, t + 1, t)
 
     NCDatasets.NCDataset(joinpath(output_dir, "global_attrib_test.nc")) do nc
         @test nc.attrib["global"] == "attribs"

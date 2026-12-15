@@ -3,6 +3,16 @@
 main
 -------
 
+- Add `reinitialize!`, which recomputes the diagnostics from the current state
+  and cache and replaces the output written when the `DiagnosticsHandler` was
+  constructed. That output comes from the state at construction, so it is wrong
+  if the state changes before the first step. For example, when a checkpoint is
+  restored into a simulation that is already built, the first output of the
+  restarted run holds the initial condition instead of the restored state.
+- In `NetCDFWriter`, an output that has the same timestamp as the last output
+  in the file now replaces it. Before, it was added after it. This happens, for
+  example, when `reinitialize!` rewrites the first output after a restart.
+
 v0.4.1
 -------
 
