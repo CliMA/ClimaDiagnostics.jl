@@ -433,6 +433,18 @@ NVTX.@annotate function interpolate_field!(
 
     space = axes(field)
 
+    # A field on a point space is copied without interpolation
+    if space isa Union{Spaces.PointSpace, Spaces.MultiPointSpace}
+        # Only the root process holds the arrays that are written
+        ClimaComms.iamroot(ClimaComms.context(field)) || return nothing
+        if haskey(writer.preallocated_output_arrays, diagnostic)
+            writer.preallocated_output_arrays[diagnostic] .= parent(field)
+        else
+            writer.preallocated_output_arrays[diagnostic] = copy(parent(field))
+        end
+        return nothing
+    end
+
     has_horizontal_space = !(space isa Spaces.FiniteDifferenceSpace)
 
     if has_horizontal_space

@@ -1,8 +1,7 @@
 import Accessors
 import NVTX
 import ClimaTimeSteppers
-import ClimaComms
-import ClimaCore: Grids, Spaces
+import ClimaCore: Grids
 
 import ..Interpolators:
     interpolate_to_pressure_coords, interpolate_to_pressure_coords!, update!
@@ -128,25 +127,7 @@ function DiagnosticsHandler(scheduled_diagnostics, Y, p, t; dt = nothing)
 
         # If it is not a reduction, call the output writer as well
         if !isa_time_reduction
-            # no need to interpolate for point spaces
-            if axes(storage[i]) isa
-               Union{Spaces.PointSpace, Spaces.MultiPointSpace}
-                # netCDFWriter expects diagnostic to be in preallocated_output_arrays
-                if diag.output_writer isa NetCDFWriter &&
-                   ClimaComms.iamroot(ClimaComms.context(storage[i]))
-                    diag.output_writer.preallocated_output_arrays[diag] =
-                        copy(parent(storage[i]))
-                end
-            else
-                interpolate_field!(
-                    diag.output_writer,
-                    storage[i],
-                    diag,
-                    Y,
-                    p,
-                    t,
-                )
-            end
+            interpolate_field!(diag.output_writer, storage[i], diag, Y, p, t)
             write_field!(diag.output_writer, storage[i], diag, Y, p, t, t)
         else
             accumulators[i] = similar(storage[i])
@@ -453,31 +434,14 @@ NVTX.@annotate function orchestrate_diagnostics(
             diagnostic_handler.storage[diag_index],
             diagnostic_handler.counters[diag_index],
         )
-        # dont interpolate for point spaces
-        if axes(diagnostic_handler.storage[diag_index]) isa
-           Union{Spaces.PointSpace, Spaces.MultiPointSpace}
-            # netCDFWriter expects diagnostic to be in preallocated_output_arrays
-            if diag.output_writer isa NetCDFWriter && ClimaComms.iamroot(
-                ClimaComms.context(diagnostic_handler.storage[diag_index]),
-            )
-                output_arrays = diag.output_writer.preallocated_output_arrays
-                storage_array = parent(diagnostic_handler.storage[diag_index])
-                if haskey(output_arrays, diag)
-                    output_arrays[diag] .= storage_array
-                else
-                    output_arrays[diag] = copy(storage_array)
-                end
-            end
-        else
-            interpolate_field!(
-                diag.output_writer,
-                diagnostic_handler.storage[diag_index],
-                diag,
-                integrator.u,
-                integrator.p,
-                integrator.t,
-            )
-        end
+        interpolate_field!(
+            diag.output_writer,
+            diagnostic_handler.storage[diag_index],
+            diag,
+            integrator.u,
+            integrator.p,
+            integrator.t,
+        )
     end
 
     # Save to disk
