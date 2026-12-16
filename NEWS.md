@@ -3,6 +3,9 @@
 main
 -------
 
+v0.4.2
+-------
+
 - Add `reinitialize!`, which recomputes the diagnostics from the current state
   and cache and replaces the output written when the `DiagnosticsHandler` was
   constructed. That output comes from the state at construction, so it is wrong
