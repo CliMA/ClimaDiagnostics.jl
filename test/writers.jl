@@ -1092,20 +1092,22 @@ end
     # Performance #
     ###############
 
+    # A single call can end before the profiler takes a sample,
+    # and `ProfileCanvas.html_file` stops on a profile without samples.
+    num_profiled_calls = 100
+
     # Profile interpolate
-    Profile.@profile Writers.interpolate_field!(
-        writer,
-        field,
-        diagnostic,
-        u,
-        p,
-        t,
-    )
+    Profile.clear()
+    Profile.@profile for _ in 1:num_profiled_calls
+        Writers.interpolate_field!(writer, field, diagnostic, u, p, t)
+    end
     ProfileCanvas.html_file("flame_interpolate_netcdf.html", Profile.fetch())
     Profile.clear()
 
     # Profile write
-    Profile.@profile Writers.write_field!(writer, field, diagnostic, u, p, t, t)
+    Profile.@profile for _ in 1:num_profiled_calls
+        Writers.write_field!(writer, field, diagnostic, u, p, t, t)
+    end
     ProfileCanvas.html_file("flame_write_netcdf.html", Profile.fetch())
 
     # Benchmark write, at a new time on every call so that each one is appended
